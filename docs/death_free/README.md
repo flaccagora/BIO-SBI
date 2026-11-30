@@ -38,6 +38,15 @@ founders, rng `[truth index, seed, 0]` (paired with the original truths' base da
 - M: hardest case for the standard model (P1 weakest direction 57k clones per endpoint, 70% of
   B->A fits on the far branch; all-12 error larger than for the original truths); tying B to A
   removes the mixed-division, death and division swaps and halves the all-12 error.
-- NUTS: dataset 0 per setting; T2 (D0, death estimated) stuck on the death branch (R-hat
-  1.38); several S0/M runs mixed poorly (R-hat up to 1.7). Truths at 0 (deaths in D0, B->A in
-  S0) can never be inside a central 90% interval, which lowers the reported coverage.
+- NUTS: dataset 0 per setting. The first runs (`nuts/`; 4 x 500 draws: the stopping rule
+  was not passed to `run()`) mixed poorly in 24 of 52 cases (rank R-hat > 1.05 or bulk ESS
+  < 100): chains in a local mode (D0 T2, 14 nats below the main mode) or spread along a ridge.
+  Rerun with `run.py nuts --strong` (`queue_rerun.sh`; `STRONG`: tempered-SMC start
+  resampled by mass, brow+probit, target acceptance 0.9, sampler seed 1, stopping rule
+  R-hat 1.01 / ESS 400 / 200, <= 2000 draws per chain) into `nuts_rerun/`: all 24 R-hat
+  <= 1.05 and ESS >= 100, 22 meet the full targets (M T1 1.014, M T5 1.043 at the cap).
+  `analyse.py` uses a rerun where one exists. For M the well-mixed posterior means are
+  further from the truth over all 12 (T1 0.026 -> 0.062, T5 0.064 -> 0.120): the first runs'
+  chains had stayed near their starts.
+- Truths at 0 (deaths in D0, B->A in S0) can never be inside a central 90% interval, which
+  lowers the reported coverage.

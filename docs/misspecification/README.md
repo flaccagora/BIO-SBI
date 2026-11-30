@@ -114,7 +114,8 @@ scenarios are independent draws with the same seed index.
   per generation, 6 total-size classes (quantiles of the fitted law) × 5 A-fraction classes
   {0, (0, ⅓], (⅓, ⅔], (⅔, 1), 1}, bins with expected count < 5 pooled — summed over
   generations (≈ 40–60 df).
-- **NUTS** (flat prior, 4 chains, adjoint kernel, adaptive stopping) of the standard model on
+- **NUTS** (flat prior, 4 chains, adjoint kernel, 300 warmup + 500 draws per chain: the stopping
+  rule set in `nuts.py` was not passed to `run()`, so it never applied) of the standard model on
   dataset 0 of every truth for MTba2, F70 and HET10 (`scripts/misspecification/nuts.py`).
 - **Dedifferentiation test** (`dediff_lrt.run_test`: LRT of B→A = B→AA = B→AB = 0, χ̄²
   calibration from the observed information) on data from the null rows N1 (B: death 0.2 /

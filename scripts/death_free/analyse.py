@@ -93,7 +93,11 @@ def nuts_runs(kind: str) -> pd.DataFrame:
     for f in sorted((D.OUT / "nuts").glob("*/*.json")):
         if f.parent.name not in lab:
             continue
-        d = json.loads(f.read_text())
+        # a strong-sampler rerun (nuts_rerun/) replaces a poorly mixed first run
+        rr = D.OUT / "nuts_rerun" / f.parent.name / f.name
+        rerun = rr.exists()
+        d = json.loads((rr if rerun else f).read_text())
+        first = json.loads(f.read_text())["convergence"]["max_rank_rhat"] if rerun else None
         if D.SHORT[d["gt"]] not in keep:
             continue
         st = d["stats"]
@@ -107,7 +111,8 @@ def nuts_runs(kind: str) -> pd.DataFrame:
                      "B_death_mean": st["B.death"]["mean"], "B_death_q95": st["B.death"]["q95"],
                      "rhat": d["convergence"]["max_rank_rhat"],
                      "ess": d["convergence"]["min_ess_bulk"],
-                     "stop": d["stop"]["reason"], "hours": d["seconds"] / 3600})  # fmt: skip
+                     "stop": d["stop"]["reason"], "hours": d["seconds"] / 3600,
+                     "rerun": rerun, "rhat_first": first})  # fmt: skip
     return pd.DataFrame(rows)
 
 

@@ -5,7 +5,8 @@ MLE (``mle``): D0 datasets 0-9 of every truth, models ``free`` (12 probabilities
 misspecification study, whose base fits of the original truths on the paired datasets are
 the reference). NUTS (``nuts``): dataset 0, flat priors, as the misspecification study's
 runs (adjoint kernel, 4 chains from L-BFGS optima of 8 prior draws, 300 warmup, tree depth
-<= 7, stop at R-hat 1.01 / bulk ESS 200 / tail ESS 100 or 500 draws per chain), for
+<= 7, 300 warmup + 500 draws per chain: the stopping rule was not passed to run() in these
+first runs), for
 ``D0:free``, ``D0:nodeath`` and ``orig:free`` (paired baseline).
 
     uv run python scripts/death_free/run.py mle --jobs all --workers 16
@@ -95,22 +96,44 @@ def make_sim(model: str):
     return sim
 
 
-def nuts_job(gt: str, kind: str, model: str, threads: int, seed: int = 0) -> tuple:
+#: Rerun settings for poorly mixed runs (``--strong``): tempered-SMC start (chain starts
+#: resampled in proportion to posterior mass, t-mixture independence proposals for separate
+#: branches), brow+probit coordinates (B's row broken as to_A first; Gaussian tails at the
+#: simplex faces), target acceptance 0.9, another sampler seed, the full stopping rule
+#: (R-hat 1.01, bulk / tail ESS 400 / 200) with up to 2000 draws per chain.
+STRONG = {"chains": 4, "max_tree_depth": 8, "target_accept": 0.9, "reparam": "brow+probit",
+          "smc": {"enabled": True, "mode": "start", "select": "resample", "imh_components": 3,
+                  "warmup": 400, "max_evals": 80000},
+          "stop": {"enabled": True, "ess": 400.0, "tail_ess": 200.0, "rhat": 1.01,
+                   "max_draws": 2000}, "sampler_seed": 1}  # fmt: skip
+
+
+def nuts_job(gt: str, kind: str, model: str, threads: int, seed: int = 0,
+             strong: bool = False) -> tuple:  # fmt: skip
     from bio_sbi.inference.exact_gw import ExactGW, ExactLikelihood
 
     t0 = time.perf_counter()
-    out = D.OUT / "nuts" / f"{kind}_{model}" / f"{gt}_s{seed}.json"
+    out = D.OUT / ("nuts_rerun" if strong else "nuts") / f"{kind}_{model}" / f"{gt}_s{seed}.json"
     if not _lock(out):
         return gt, f"{kind}:{model}", 0.0, "locked"
     try:
         data = D.dataset(gt, seed, kind)
         sim = make_sim(model)
         lik = ExactLikelihood(sim, D.dl.observation(None), data, kernel="adjoint")
-        m = ExactGW(kernel="adjoint", threads=threads, chains=4, init_starts=8, warmup=300,
-                    draws=500, log_every=0, seed=seed, max_tree_depth=7,
-                    stop={"enabled": True, "ess": 200.0, "tail_ess": 100.0,
-                          "max_draws": 500})  # fmt: skip
-        theta, diag = m.run(lik, key=("death_free", kind, model, gt, seed))
+        if strong:
+            kw = {k: v for k, v in STRONG.items() if k != "sampler_seed"}
+            m = ExactGW(kernel="adjoint", threads=threads, init_starts=8, warmup=400, draws=500,
+                        log_every=0, seed=STRONG["sampler_seed"], **kw)  # fmt: skip
+        else:
+            m = ExactGW(kernel="adjoint", threads=threads, chains=4, init_starts=8, warmup=300,
+                        draws=500, log_every=0, seed=seed, max_tree_depth=7,
+                        stop={"enabled": True, "ess": 200.0, "tail_ess": 100.0,
+                              "max_draws": 500})  # fmt: skip
+        # stop / smc must be passed to run() explicitly (the first runs did not: fixed 500
+        # draws per chain, no stopping rule)
+        theta, diag = m.run(lik, key=("death_free", kind, model, gt, seed, strong),
+                            stop=m.stop if strong else None,
+                            smc=m.smc if strong else None)  # fmt: skip
         phys = sim.space.decode(np.asarray(theta))[:, :12]
         Ps = phys.reshape(-1, 2, 6)
         summ = [C.summaries(P) for P in Ps]
@@ -118,7 +141,8 @@ def nuts_job(gt: str, kind: str, model: str, threads: int, seed: int = 0) -> tup
         for k in SUMMARIES:
             cols[k] = np.array([s[k] for s in summ])
         truth = truth_dict(gt, kind)
-        res = {"gt": gt, "kind": kind, "model": model, "seed": seed, "stats": {}}
+        res = {"gt": gt, "kind": kind, "model": model, "seed": seed, "stats": {},
+               "sampler": STRONG if strong else "default"}
         for k, v in cols.items():
             mu, sd = float(v.mean()), float(v.std())
             q05, q50, q95 = (float(x) for x in np.quantile(v, [0.05, 0.5, 0.95]))
@@ -150,6 +174,8 @@ def main():
     ap.add_argument("--seeds", default="0-9")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--strong", action="store_true", help="nuts: rerun with STRONG settings")
+    ap.add_argument("--runs", default="", help="nuts: explicit kind:model:gt list")
     args = ap.parse_args()
     sel = set(args.truths.split(","))
     lo, hi = (int(x) for x in args.seeds.split("-")) if "-" in args.seeds else (int(args.seeds),) * 2
@@ -164,7 +190,14 @@ def main():
                                 or f.with_suffix(".lock").exists()):
                             todo.append((mle_job, (gt, seed, kind, model)))
     else:
-        for km in args.jobs.split(","):
+        base = D.OUT / ("nuts_rerun" if args.strong else "nuts")
+        if args.runs:
+            for r in args.runs.split(","):
+                kind, model, gt = r.split(":")
+                f = base / f"{kind}_{model}" / f"{gt}_s0"
+                if not f.with_suffix(".json").exists() and not f.with_suffix(".lock").exists():
+                    todo.append((nuts_job, (gt, kind, model, args.threads, 0, args.strong)))
+        for km in ([] if args.runs else args.jobs.split(",")):
             kind, model = km.split(":")
             for gt in (g for g in D.gts("M" if kind == "M" else "D0") if g in sel):
                 f = D.OUT / "nuts" / f"{kind}_{model}" / f"{gt}_s0"
