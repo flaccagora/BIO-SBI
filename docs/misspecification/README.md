@@ -117,6 +117,12 @@ scenarios are independent draws with the same seed index.
 - **NUTS** (flat prior, 4 chains, adjoint kernel, 300 warmup + 500 draws per chain: the stopping
   rule set in `nuts.py` was not passed to `run()`, so it never applied) of the standard model on
   dataset 0 of every truth for MTba2, F70 and HET10 (`scripts/misspecification/nuts.py`).
+  All 27 were rerun with `nuts.py --strong` (SMC start, brow+probit, target acceptance 0.9,
+  stopping rule R-hat 1.01 / ESS 400 / 200, <= 2000 draws per chain); HET10 T3 / P2 with
+  `--strong --no-smc` (L-BFGS starts within 3 nats) because the SMC start missed their mode
+  by 55 / 267 nats. `results/.../nuts/` now holds the reruns; the first runs are in
+  `nuts_first_no_stop_rule/`, the two missed SMC reruns in `nuts_rerun_smc_missed/`; audit:
+  `scripts/death_free/audit_reruns.py`.
 - **Dedifferentiation test** (`dediff_lrt.run_test`: LRT of B→A = B→AA = B→AB = 0, χ̄²
   calibration from the observed information) on data from the null rows N1 (B: death 0.2 /
   persist 0.8) and N2 (death 0.1 / persist 0.5 / B→BB 0.4) of the dediff study (A row =

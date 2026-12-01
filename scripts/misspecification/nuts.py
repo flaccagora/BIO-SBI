@@ -38,7 +38,7 @@ STRONG = {"chains": 4, "max_tree_depth": 8, "target_accept": 0.9, "reparam": "br
                    "max_draws": 2000}}  # fmt: skip
 
 
-def one(scen: str, gt: str, threads: int, strong: bool = False) -> tuple:
+def one(scen: str, gt: str, threads: int, strong: bool = False, no_smc: bool = False) -> tuple:
     from bio_sbi.inference.exact_gw import ExactGW
 
     t0 = time.perf_counter()
@@ -54,7 +54,15 @@ def one(scen: str, gt: str, threads: int, strong: bool = False) -> tuple:
         lik = C.make_lik(data)
         # reduced run length (budget): 300 warmup, stop at bulk ESS 200 / tail ESS 100 /
         # R-hat 1.01 or 500 draws per chain
-        if strong:
+        if strong and no_smc:
+            # STRONG without the SMC start: chains start at L-BFGS optima of 16 prior draws,
+            # only those within 3 nats of the best (the SMC population can miss a very
+            # peaked mode, e.g. HET10 T3 / P2 by 55 / 267 nats)
+            kw = {k: v for k, v in STRONG.items() if k != "smc"}
+            m = ExactGW(kernel="adjoint", threads=threads, init_starts=16, init_tolerance=3.0,
+                        warmup=400, draws=500, log_every=0, seed=1, **kw)  # fmt: skip
+            theta, diag = m.run(lik, key=("missp", scen, gt, "strong-lbfgs"), stop=m.stop)
+        elif strong:
             m = ExactGW(kernel="adjoint", threads=threads, init_starts=8, warmup=400,
                         draws=500, log_every=0, seed=1, **STRONG)  # fmt: skip
             theta, diag = m.run(lik, key=("missp", scen, gt, "strong"), stop=m.stop, smc=m.smc)
@@ -71,7 +79,9 @@ def one(scen: str, gt: str, threads: int, strong: bool = False) -> tuple:
         for k in summ[0]:
             cols[k] = np.array([s[k] for s in summ])
         truth = {**C.pdict(C.TRUTHS[gt]), **C.summaries(C.TRUTHS[gt])}
-        res = {"scen": scen, "gt": gt, "stats": {}, "sampler": STRONG if strong else "default"}
+        res = {"scen": scen, "gt": gt, "stats": {},
+               "sampler": ({**STRONG, "smc": "off: L-BFGS starts within 3 nats"} if no_smc
+                           else STRONG) if strong else "default"}  # fmt: skip
         for k, v in cols.items():
             mu, sd = float(v.mean()), float(v.std())
             q05, q95 = (float(x) for x in np.quantile(v, [0.05, 0.95]))
@@ -105,6 +115,7 @@ def main():
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--strong", action="store_true", help="rerun with STRONG into nuts_rerun/")
+    ap.add_argument("--no-smc", action="store_true", help="--strong with L-BFGS starts, no SMC")
     args = ap.parse_args()
     base = RERUN_DIR if args.strong else NUTS_DIR
     jobs = [(s, g) for s in args.scen.split(",") for g in args.gts.split(",")
@@ -113,7 +124,7 @@ def main():
     print(f"{len(jobs)} NUTS runs", flush=True)
     t0 = time.time()
     with ProcessPoolExecutor(args.workers) as pool:
-        futs = [pool.submit(one, s, g, args.threads, args.strong) for s, g in jobs]
+        futs = [pool.submit(one, s, g, args.threads, args.strong, args.no_smc) for s, g in jobs]
         for k, f in enumerate(as_completed(futs), 1):
             s, g, sec, err = f.result()
             print(f"[{k}/{len(jobs)}] {time.time() - t0:.0f}s {s}/{g} "

@@ -45,7 +45,11 @@ founders, rng `[truth index, seed, 0]` (paired with the original truths' base da
   resampled by mass, brow+probit, target acceptance 0.9, sampler seed 1, stopping rule
   R-hat 1.01 / ESS 400 / 200, <= 2000 draws per chain) into `nuts_rerun/`: all 24 R-hat
   <= 1.05 and ESS >= 100, 22 meet the full targets (M T1 1.014, M T5 1.043 at the cap).
-  `analyse.py` uses a rerun where one exists. For M the well-mixed posterior means are
+  `analyse.py` uses a rerun where one exists. `audit_reruns.py` compares the best
+  log-likelihood reached by the first run's and the rerun's chains (table
+  `tables/rerun_audit.json`): every death_free rerun reached the first run's best region
+  (within 1.4 nats); in the misspecification study the SMC start missed a very peaked mode
+  twice (HET10 T3 / P2, 55 / 267 nats), so those two were rerun with L-BFGS starts. For M the well-mixed posterior means are
   further from the truth over all 12 (T1 0.026 -> 0.062, T5 0.064 -> 0.120): the first runs'
   chains had stayed near their starts.
 - Truths at 0 (deaths in D0, B->A in S0) can never be inside a central 90% interval, which
