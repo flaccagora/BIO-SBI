@@ -109,6 +109,19 @@ method:
     check_every: 8
     local_k: 0
     keep_population: true
+  # ---- mode check (on by default): after sampling, compare the best L-BFGS optimum of the log
+  # posterior (the initial optima, or `starts` extra L-BFGS runs after an SMC / warm start) with
+  # the best draw. Missed mode = an optimum above every draw by more than `tolerance` plus the
+  # gap expected for the best of N Gaussian draws (chi2_d(1/N) / 2); after an SMC / warm start
+  # it is rerun once from L-BFGS starts within `tolerance` nats of the best optimum
+  # (on_fail: rerun) or only reported (warn). Stuck chains (a chain's best draw that far below
+  # the others') are reported. Results in metrics.json exact_gw.mode_check. A tempered-SMC start
+  # missed a very peaked mode by 55-267 nats in the misspecification reruns (HET10).
+  mode_check:
+    enabled: true
+    starts: 8
+    tolerance: 5.0
+    on_fail: rerun             # rerun | warn
   grid:                        # FFT grid per horizon, from the dataset's largest counts
     factor: 1.25               # L = next_fast_len(max(min_size, factor * max_count + margin))
     margin: 16

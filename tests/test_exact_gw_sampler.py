@@ -301,3 +301,79 @@ def test_pipeline_warm_start_and_stop(tmp_path):
     n_kept = min(int(cfg.budget.posterior_samples), 2 * d["draws_per_chain"])
     assert metrics["posterior_samples_drawn"] == n_kept
     assert json.loads((warm / "metrics.json").read_text())["exact_gw"]["stop"]["trajectory"]
+
+
+# ---------------------------------------------------------------- mode check
+class WeightedLik(GaussLik):
+    """Gaussian mixture with unequal heights: mode ``i`` lowered by ``drop[i]`` nats."""
+
+    def __init__(self, modes, cov, drop, clones=100):
+        super().__init__(modes, cov, clones)
+        self.drop = np.asarray(drop, float)
+
+    def log_posterior_u(self, u):
+        self.evals += 1
+        r = [u - m for m in self.modes]
+        lps = np.array([-0.5 * x @ self.prec @ x for x in r]) - self.drop
+        top = lps.max()
+        w = np.exp(lps - top)
+        g = -sum(wi * (self.prec @ x) for wi, x in zip(w, r, strict=True)) / w.sum()
+        return float(top + np.log(w.sum())), g
+
+
+def test_mode_check_passes_a_well_mixed_run():
+    lik = GaussLik([np.full(7, 0.2)], correlated_cov(7))
+    _, diag = method().run(lik)
+    mc = diag["mode_check"]
+    assert mc["start"] == "lbfgs" and not mc["missed_mode"] and mc["stuck_chains"] == []
+    # the best of 400 draws in 7 dimensions lies ~chi2_7(1/400)/2 below the mode
+    assert 0 <= mc["gap"] < mc["expected_gap"] + mc["tolerance"]
+    assert 0.3 < mc["expected_gap"] < 1.5
+    _, off = method(mode_check={"enabled": False}).run(lik)
+    assert "mode_check" not in off
+
+
+def test_mode_check_reruns_a_missed_mode(tmp_path):
+    """Warm start entirely inside a mode 40 nats below the main one: flagged, then rerun
+    from L-BFGS starts, which find the main mode."""
+    cov = correlated_cov(7, 0.2, 0.0)
+    low, high = np.full(7, -1.5), np.full(7, 1.5)
+    lik = WeightedLik([low, high], cov, drop=[40.0, 0.0], clones=100)
+    out, _ = _previous_run(tmp_path, lik, np.random.default_rng(4), modes=[low])
+    prev = load_previous_posterior(out, lik.space)
+    m = method(init_starts=8, warm_start_options={"n_prev": 100})
+    draws, diag = m.run(lik, warm=prev, mode_check={"on_fail": "warn"})
+    mc = diag["mode_check"]
+    assert mc["start"] == "warm" and mc["missed_mode"] and mc["gap"] > 30
+    assert draws.mean() < expit(-1.0)  # stayed in the low mode (u ~ -1.5)
+    draws, diag = m.run(lik, warm=prev)  # default on_fail = rerun
+    mc = diag["mode_check"]
+    assert mc["start"] == "lbfgs" and not mc["missed_mode"]
+    assert mc["rerun_of"]["start"] == "warm" and mc["rerun_of"]["mode_check"]["missed_mode"]
+    assert draws.mean() > expit(1.0) and "warm_start" not in diag  # main mode (u ~ 1.5)
+
+
+def test_mode_check_flags_stuck_chains():
+    m = method()
+    rng = np.random.default_rng(0)
+    res = [SimpleNamespace(draws=np.zeros((200, 7)), logp=-rng.chisquare(7, 200) / 2 - off)
+           for off in (0.0, 0.0, 0.0, 20.0)]  # fmt: skip
+    info = m._mode_check(None, res, [0.0, -20.0], ("t",), None, m.mode_check, "lbfgs", "t")
+    assert info["stuck_chains"] == [3] and not info["missed_mode"]
+    assert info["chain_best_behind"][3] > 15
+
+
+def test_mode_check_reaches_the_method_from_the_config():
+    from bio_sbi.pipeline import build_components
+
+    from .test_pipeline import config
+
+    m = build_components(config("inference=exact_gw")).method
+    assert m.mode_check == {"enabled": True, "starts": 8, "tolerance": 5.0, "on_fail": "rerun"}
+    m = build_components(config("inference=exact_gw", "inference.method.mode_check.on_fail=warn",
+                                "inference.method.mode_check.tolerance=3")).method  # fmt: skip
+    assert m.mode_check["on_fail"] == "warn" and m.mode_check["tolerance"] == 3
+    with pytest.raises(ValueError, match="unknown"):
+        ExactGW(mode_check={"start": 3})
+    with pytest.raises(ValueError, match="on_fail"):
+        ExactGW(mode_check={"on_fail": "ignore"})

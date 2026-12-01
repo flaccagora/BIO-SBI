@@ -444,6 +444,16 @@ STOP_DEFAULTS: dict = {
 }
 
 
+#: Defaults of ``inference.method.mode_check`` (see :class:`ExactGW` and
+#: :meth:`ExactGW._mode_check`).
+MODE_CHECK_DEFAULTS: dict = {
+    "enabled": True,
+    "starts": 8,  # L-BFGS starts for runs without an L-BFGS initialisation (SMC / warm start)
+    "tolerance": 5.0,  # nats beyond the gap expected for the best of N Gaussian draws
+    "on_fail": "rerun",  # missed mode after an SMC / warm start: rerun | warn
+}
+
+
 #: Defaults of ``inference.method.smc`` (see :class:`ExactGW`).
 SMC_DEFAULTS: dict = {
     "enabled": False,
@@ -742,6 +752,15 @@ class ExactGW(InferenceMethod):
             warmup. ``mode: final``: the SMC final-stage chains (adaptive RW + independence
             MH run to nested R-hat / ESS targets, as ``exact_bh``) are the draws, no NUTS.
             The population and the estimated evidence are in ``diagnostics["smc"]``.
+        mode_check: Log-density audit after sampling (:data:`MODE_CHECK_DEFAULTS`, on by
+            default): the best L-BFGS optimum of the log posterior (the initial optima, or
+            ``starts`` extra L-BFGS runs after an SMC / warm start) against the best sampled
+            draw. A *missed mode* (optimum above every draw by more than ``tolerance`` plus
+            the gap expected for the best of N Gaussian draws, ``chi2_d(1/N) / 2``) after an
+            SMC / warm start is rerun once from L-BFGS starts within ``tolerance`` nats of
+            the best optimum (``on_fail: rerun``) or only reported (``warn``); *stuck chains*
+            (a chain's best draw that far below the overall best) are reported. Results in
+            ``diagnostics["mode_check"]``.
         device, seed, rounds, **_: Accepted for interface compatibility (``rounds`` must
             be 1; neural-network settings are ignored).
     """
@@ -774,6 +793,7 @@ class ExactGW(InferenceMethod):
         reparam: str = "none",
         stick_order: dict | None = None,
         smc: dict | None = None,
+        mode_check: dict | None = None,
         device: str = "cpu",
         seed: int = 0,
         rounds: int = 1,
@@ -812,6 +832,9 @@ class ExactGW(InferenceMethod):
             raise ValueError("inference.method.smc.mode must be start or final")
         if self.smc["select"] not in ("resample", "kmeans"):
             raise ValueError("inference.method.smc.select must be resample or kmeans")
+        self.mode_check = _options(mode_check, MODE_CHECK_DEFAULTS, "mode_check")
+        if self.mode_check["on_fail"] not in ("rerun", "warn"):
+            raise ValueError("inference.method.mode_check.on_fail must be rerun or warn")
 
     # The sbi training hooks do not apply.
     def make_trainer(self, prior, tracker):
@@ -837,7 +860,8 @@ class ExactGW(InferenceMethod):
         return StickCoordinates(lik, self.reparam, self.stick_order)
 
     def _initial_points(self, lik: ExactLikelihood, n_starts: int, n_keep: int, key,
-                        coords: StickCoordinates | None = None):  # fmt: skip
+                        coords: StickCoordinates | None = None,
+                        tolerance: float | None = None):  # fmt: skip
         # prior draws of the sticks (the same Betas as ParameterSpace.prior), drawn with
         # NumPy so concurrent SBC cases do not share torch's global RNG
         coords = coords or self.coordinates(lik)
@@ -868,7 +892,8 @@ class ExactGW(InferenceMethod):
         best = results[order[0]][1]
         # Optima far below the best carry negligible posterior mass (a mode 20 nats down
         # has relative weight ~e^-20): chains start around the good ones only, cycling.
-        good = [results[i] for i in order if results[i][1] >= best - self.init_tolerance]
+        tol = self.init_tolerance if tolerance is None else float(tolerance)
+        good = [results[i] for i in order if results[i][1] >= best - tol]
         kept = [good[c % len(good)] for c in range(n_keep)]
         return [u for u, _ in kept], [lp for _, lp in results]
 
@@ -973,7 +998,9 @@ class ExactGW(InferenceMethod):
             draws=None, init_starts=None, max_tree_depth=None,
             warm: PreviousPosterior | None = None,
             stop: dict | None = None, smc: dict | None = None,
-            coords: StickCoordinates | None = None) -> tuple[np.ndarray, dict]:  # fmt: skip
+            coords: StickCoordinates | None = None,
+            mode_check: dict | None = None,
+            _init_tolerance: float | None = None) -> tuple[np.ndarray, dict]:  # fmt: skip
         """Sample the posterior of ``lik``; returns ``(theta draws, diagnostics)``.
 
         ``warm`` (a previous posterior) replaces the L-BFGS initialisation and the warmup
@@ -981,8 +1008,15 @@ class ExactGW(InferenceMethod):
         ``enabled``) replaces the fixed ``draws``. Both off reproduce the plain run.
         ``smc`` (options as :data:`SMC_DEFAULTS`, used if ``enabled`` and not ``warm``):
         tempered SMC start or sampler. ``coords``: NUTS coordinates (default
-        :meth:`coordinates`, i.e. ``reparam``).
+        :meth:`coordinates`, i.e. ``reparam``). ``mode_check`` (options as
+        :data:`MODE_CHECK_DEFAULTS`; default the method's): log-density audit of the draws
+        against L-BFGS optima (:meth:`_mode_check`), with a rerun on a missed mode.
         """
+        mc = self.mode_check if mode_check is None else _options(mode_check,
+                                                                 MODE_CHECK_DEFAULTS,
+                                                                 "mode_check")  # fmt: skip
+        args = {"chains": chains, "warmup": warmup, "draws": draws, "init_starts": init_starts,
+                "max_tree_depth": max_tree_depth}  # fmt: skip
         depth = int(max_tree_depth or self.max_tree_depth)
         chains = int(chains or self.chains)
         warmup = int(self.warmup if warmup is None else warmup)
@@ -1012,7 +1046,8 @@ class ExactGW(InferenceMethod):
                      "population members %s, warmup %d", name, smc_info["evals"], t_init,
                      warm_info["start_indices"], warmup)  # fmt: skip
         elif warm is None:
-            inits, optima = self._initial_points(lik, starts, chains, key, coords)
+            inits, optima = self._initial_points(lik, starts, chains, key, coords,
+                                                 tolerance=_init_tolerance)  # fmt: skip
             t_init = time.perf_counter() - t0
             LOG.info("%s: initial optimisation %.1fs, best log posteriors %s", name, t_init,
                      np.round(sorted(optima, reverse=True)[:chains], 1))  # fmt: skip
@@ -1162,7 +1197,71 @@ class ExactGW(InferenceMethod):
             diag["smc_start"] = warm_info
             diag["likelihood_evals_smc"] = smc_info["evals"]
             diag.pop("warm_start", None)
+        if mc["enabled"]:
+            start_kind = "smc" if smc is not None else "warm" if warm is not None else "lbfgs"
+            info = self._mode_check(lik, res, optima if start_kind == "lbfgs" else check,
+                                    key, coords, mc, start_kind, name)  # fmt: skip
+            diag["mode_check"] = info
+            if info["missed_mode"] and start_kind != "lbfgs" and mc["on_fail"] == "rerun":
+                LOG.warning("%s: rerunning from L-BFGS starts within %.1f nats of the best "
+                            "optimum", name, mc["tolerance"])  # fmt: skip
+                n_init = max(int(args["init_starts"] or self.init_starts), 2 * int(mc["starts"]))
+                theta2, diag2 = self.run(
+                    lik, key=(*key, "mode-check-rerun"), **{**args, "init_starts": n_init},
+                    warm=None, stop=stop,
+                    smc=None, coords=coords, mode_check={**mc, "on_fail": "warn"},
+                    _init_tolerance=mc["tolerance"],
+                )  # fmt: skip
+                first = {k: diag.get(k) for k in ("max_rank_rhat", "min_ess_bulk",
+                                                  "draws_per_chain", "seconds")}  # fmt: skip
+                diag2["mode_check"]["rerun_of"] = {"start": start_kind, **first,
+                                                   "mode_check": info}  # fmt: skip
+                diag2["seconds"] = diag2["seconds"] + diag["seconds"]
+                return theta2, diag2
         return theta.reshape(-1, theta.shape[-1]), diag
+
+    def _mode_check(self, lik, res, optima, key, coords, mc: dict, start_kind: str,
+                    name: str) -> dict:  # fmt: skip
+        """Log-density audit of a run: does any L-BFGS optimum lie clearly above every draw
+        (a mode the chains missed), and is any chain's best draw clearly below the others'
+        (a chain stuck in a lower mode)?
+
+        Optima: the initial L-BFGS optima of a plain run (no extra cost), else ``starts``
+        new L-BFGS runs (own random stream: the draws are unchanged). Under a Gaussian
+        posterior in ``d`` dimensions the best of ``N`` draws lies about
+        ``chi2_d.ppf(1 / N) / 2`` nats below the mode, so a gap is flagged only beyond that
+        plus ``tolerance``. Log densities are those of the sampler coordinates.
+        """
+        from scipy.stats import chi2
+
+        if not optima:
+            _, optima = self._initial_points(lik, int(mc["starts"]), 1, (*key, "mode-check"),
+                                             coords)  # fmt: skip
+        d = len(res[0].draws[0])
+        n_total = sum(len(r.draws) for r in res)
+        n_chain = min(len(r.draws) for r in res)
+        exp_all = 0.5 * float(chi2.ppf(1.0 / max(n_total, 2), d))
+        exp_chain = 0.5 * float(chi2.ppf(1.0 / max(n_chain, 2), d))
+        chain_best = [float(r.logp.max()) for r in res]
+        best_sampled, best_opt = max(chain_best), float(max(optima))
+        gap = best_opt - best_sampled
+        tol = float(mc["tolerance"])
+        missed = bool(gap > exp_all + tol)
+        behind = [best_sampled - b for b in chain_best]
+        stuck = [c for c, g in enumerate(behind) if g > exp_chain + tol]
+        info = {"start": start_kind, "best_optimum": best_opt, "best_sampled": best_sampled,
+                "gap": gap, "expected_gap": exp_all, "tolerance": tol, "missed_mode": missed,
+                "chain_best_behind": behind, "expected_chain_gap": exp_chain,
+                "stuck_chains": stuck, "optima": sorted(map(float, optima), reverse=True)}  # fmt: skip
+        if missed:
+            LOG.warning("%s: mode check - an L-BFGS optimum lies %.1f nats above every draw "
+                        "(expected %.1f for the best of %d draws): the chains missed a mode",
+                        name, gap, exp_all, n_total)  # fmt: skip
+        if stuck:
+            LOG.warning("%s: mode check - chains %s stay %s nats below the best draw: stuck "
+                        "in a lower mode", name, stuck,
+                        [round(behind[c], 1) for c in stuck])  # fmt: skip
+        return info
 
     # ---------------------------------------------------------------- SMC
     def _run_smc(self, lik: ExactLikelihood, coords: StickCoordinates, o: dict, key,
